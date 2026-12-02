@@ -1,53 +1,55 @@
-"""Splitting and evaluation utilities.
-
-Top-K accuracy : Precision@K, Recall@K, NDCG@K, HitRate@K
-Beyond accuracy: catalogue coverage, novelty, intra-list diversity, popularity bias (avg popularity + Gini)
-
-MAE / RMSE are intentionally NOT computed: the main signal is implicit (interested / attended = 1,
-no rating is predicted), so ranking metrics are the appropriate evaluation.
-"""
+"""Per-user splitting and ranking evaluation for implicit-feedback recommendation."""
 from __future__ import annotations
-
 import itertools
-
 import numpy as np
 import pandas as pd
 
 
-# =========================================================================== splitting
-def split_interactions(df: pd.DataFrame, test_frac=0.2, val_frac=0.1, strategy="random",
-                       time_col=None, min_interactions=3, seed=42):
-    """Per-user split into train / validation / test.
+def split_interactions(df: pd.DataFrame, test_frac=0.2, val_frac=0.1,
+                       strategy="random", time_col=None, min_interactions=5, seed=42):
+    """Split each sufficiently active user independently.
 
-    strategy="random"  : each user's interactions are shuffled, last test_frac -> test, previous val_frac -> val.
-    strategy="temporal": ordered by ``time_col`` (e.g. event start time) so the future is predicted from the past.
-    Users with fewer than ``min_interactions`` interactions stay entirely in train.
+    Users with fewer than min_interactions remain in training. For eligible users,
+    each receives at least one validation and one test interaction.
     """
     rng = np.random.default_rng(seed)
-    df = df.sample(frac=1.0, random_state=seed).reset_index(drop=True)      # shuffle (breaks ties randomly)
-    if strategy == "temporal":
-        if time_col is None:
-            raise ValueError("time_col is required for a temporal split")
-        t = pd.to_datetime(df[time_col], utc=True, errors="coerce")
-        key = t.astype("int64").where(t.notna(), np.nan)
-        key = key.fillna(key.median())
-    else:
-        key = pd.Series(rng.random(len(df)))
-    pct = key.groupby(df["user_id"]).rank(method="first", pct=True)
-    n = df.groupby("user_id")["user_id"].transform("size")
-    eligible = n >= min_interactions
-    is_test = eligible & (pct > 1 - test_frac)
-    is_val = eligible & (pct > 1 - test_frac - val_frac) & ~is_test
-    return df[~is_test & ~is_val].copy(), df[is_val].copy(), df[is_test].copy()
+    train_parts, val_parts, test_parts = [], [], []
+    shuffled = df.sample(frac=1.0, random_state=seed).reset_index(drop=True)
+
+    for _, group in shuffled.groupby("user_id", sort=False):
+        if len(group) < min_interactions:
+            train_parts.append(group)
+            continue
+        if strategy == "temporal":
+            if time_col is None or time_col not in group.columns:
+                raise ValueError("A valid time_col is required for a temporal split.")
+            group = group.assign(_time=pd.to_datetime(group[time_col], utc=True, errors="coerce"))
+            group = group.sort_values("_time", na_position="first").drop(columns="_time")
+        elif strategy == "random":
+            group = group.sample(frac=1.0, random_state=int(rng.integers(0, 2**31 - 1)))
+        else:
+            raise ValueError("strategy must be 'random' or 'temporal'.")
+
+        n = len(group)
+        n_test = max(1, int(round(n * test_frac)))
+        n_val = max(1, int(round(n * val_frac)))
+        if n_test + n_val >= n:
+            n_test, n_val = 1, 1
+        train_parts.append(group.iloc[:n - n_val - n_test])
+        val_parts.append(group.iloc[n - n_val - n_test:n - n_test])
+        test_parts.append(group.iloc[n - n_test:])
+
+    train = pd.concat(train_parts, ignore_index=True) if train_parts else df.iloc[0:0].copy()
+    val = pd.concat(val_parts, ignore_index=True) if val_parts else df.iloc[0:0].copy()
+    test = pd.concat(test_parts, ignore_index=True) if test_parts else df.iloc[0:0].copy()
+    return train, val, test
 
 
-# =========================================================================== metrics
 def _dcg(n_rel_positions):
     return np.sum(1.0 / np.log2(np.arange(2, n_rel_positions + 2)))
 
 
 def ranking_metrics(topk, truth_sets, k):
-    """Mean Precision@k, Recall@k, NDCG@k and HitRate@k over users."""
     P, R, N, H = [], [], [], []
     for recs, truth in zip(topk, truth_sets):
         recs = recs[:k]
@@ -57,7 +59,10 @@ def ranking_metrics(topk, truth_sets, k):
         dcg = np.sum(hits / np.log2(np.arange(2, len(recs) + 2)))
         N.append(dcg / _dcg(min(k, len(truth))))
         H.append(float(hits.sum() > 0))
-    return {f"precision@{k}": np.mean(P), f"recall@{k}": np.mean(R), f"ndcg@{k}": np.mean(N), f"hitrate@{k}": np.mean(H)}
+    return {
+        f"precision@{k}": float(np.mean(P)), f"recall@{k}": float(np.mean(R)),
+        f"ndcg@{k}": float(np.mean(N)), f"hitrate@{k}": float(np.mean(H))
+    }
 
 
 def gini(x):
@@ -69,79 +74,143 @@ def gini(x):
 
 
 def beyond_accuracy(topk, item_pop, n_train_users, n_items, item_vectors=None):
-    """Coverage, novelty, diversity and popularity-bias statistics of a set of recommendation lists."""
     flat = topk.ravel()
+
+    if len(flat) == 0:
+        return {
+            "coverage": 0.0,
+            "novelty": np.nan,
+            "avg_rec_popularity": np.nan,
+            "gini_exposure": np.nan,
+            "diversity_ILD": np.nan,
+        }
+
     exposure = np.bincount(flat, minlength=n_items)
+
     out = {
         "coverage": float((exposure > 0).sum() / n_items),
-        "novelty": float(np.mean(-np.log2((item_pop[flat] + 1) / (n_train_users + 1)))),   # mean self-information (bits)
+        "novelty": float(
+            np.mean(-np.log2(
+                (item_pop[flat] + 1) / (n_train_users + 1)
+            ))
+        ),
         "avg_rec_popularity": float(item_pop[flat].mean()),
         "gini_exposure": gini(exposure),
     }
-    if item_vectors is not None:
+
+    # Calculate group-metadata diversity only for pairs
+    # where both recommended events have known group metadata.
+    if item_vectors is not None and topk.shape[1] > 1:
         ild = []
+
         for recs in topk:
             V = item_vectors[recs]
-            sim = (V @ V.T).toarray() if hasattr(V, "toarray") else V @ V.T
-            k = len(recs)
-            ild.append(1 - (sim.sum() - np.trace(sim)) / (k * (k - 1))) if k > 1 else None
-        out["diversity_ILD"] = float(np.mean([v for v in ild if v is not None]))
+
+            known = np.asarray(V.getnnz(axis=1)).ravel() > 0
+            valid_pairs = np.outer(known, known)
+            np.fill_diagonal(valid_pairs, False)
+
+            if not valid_pairs.any():
+                continue
+
+            sim = (V @ V.T).toarray()
+            pairwise_dissimilarity = 1.0 - sim
+
+            ild.append(
+                float(pairwise_dissimilarity[valid_pairs].mean())
+            )
+
+        out["diversity_ILD"] = (
+            float(np.mean(ild)) if ild else np.nan
+        )
+
     return out
 
 
 def evaluate_model(model, catalog, test_df, ks=(5, 10), item_vectors=None, batch_size=256):
-    """Evaluate an already-fitted model on a held-out table of positive interactions.
+    """Evaluate on warm test events; count cold test events separately.
 
-    Evaluated users = users with >=1 held-out positive AND >=1 training interaction.
-    Previously seen (training) events are never recommended.
-    Returns (metrics_dict, topk_matrix_of_item_indices, evaluated_user_indices).
+    Warm means the event has at least one interaction in training. This avoids
+    treating an item absent from the training catalogue signal as an ordinary
+    collaborative-filtering ranking target.
     """
-    kmax = max(ks)
-    t = test_df.assign(u=test_df["user_id"].map(catalog.user_index), i=test_df["event_id"].map(catalog.item_index))
+    t = test_df.copy()
+    t["u"] = t["user_id"].map(catalog.user_index)
+    t["i"] = t["event_id"].map(catalog.item_index)
     t = t.dropna(subset=["u", "i"])
+    warm_mask = t["i"].map(lambda i: model.item_pop[int(i)] > 0)
+    n_warm = int(warm_mask.sum())
+    n_cold = int((~warm_mask).sum())
+    t = t[warm_mask]
     truth = t.groupby("u")["i"].apply(lambda s: set(s.astype(int)))
     has_train = np.asarray(model.R.sum(axis=1)).ravel() > 0
-    users = np.array([int(u) for u in truth.index if has_train[int(u)]])
+    users = np.array([int(u) for u in truth.index if has_train[int(u)]], dtype=int)
     truth_sets = [truth.loc[u] for u in users]
+    metrics = {
+        "n_eval_users": int(len(users)),
+        "n_test_warm_interactions": n_warm,
+        "n_test_cold_interactions": n_cold,
+    }
+    if len(users) == 0:
+        for k in ks:
+            metrics.update({f"precision@{k}": np.nan, f"recall@{k}": np.nan,
+                            f"ndcg@{k}": np.nan, f"hitrate@{k}": np.nan})
+        return metrics, np.empty((0, max(ks)), dtype=int), users
 
-    topk = np.vstack([model.topk(users[s:s + batch_size], kmax) for s in range(0, len(users), batch_size)])
-    metrics = {"n_eval_users": len(users)}
+    kmax = min(max(ks), int(np.count_nonzero(model.item_pop > 0)))
+    all_topk = []
+    warm_items = model.item_pop > 0
+    for start in range(0, len(users), batch_size):
+        batch = users[start:start + batch_size]
+        scores = np.asarray(model.score(batch), dtype=np.float64)
+        scores += 1e-9 * (model.item_pop / max(model.item_pop.max(), 1))
+        scores[:, ~warm_items] = -np.inf
+        rr, cc = model.R[batch].nonzero()
+        scores[rr, cc] = -np.inf
+        part = np.argpartition(-scores, kmax - 1, axis=1)[:, :kmax]
+        part_scores = np.take_along_axis(scores, part, axis=1)
+        order = np.argsort(-part_scores, axis=1)
+        all_topk.append(np.take_along_axis(part, order, axis=1))
+    topk = np.vstack(all_topk)
+
     for k in ks:
         metrics.update(ranking_metrics(topk, truth_sets, k))
-    metrics.update(beyond_accuracy(topk[:, :max(ks)], model.item_pop, catalog.n_users, catalog.n_items, item_vectors))
+    metrics.update(beyond_accuracy(topk[:, :max(ks)], model.item_pop,
+                                   catalog.n_users, catalog.n_items, item_vectors))
     return metrics, topk, users
 
 
 def recall_by_item_warmth(topk, users, catalog, train_df, test_df, k=10):
-    """Recall@k split by whether the held-out event had ANY training interaction ('warm') or none ('cold').
-    Shows how collaborative models fail on brand-new events while content-based ones do not."""
     warm_items = set(train_df["event_id"])
     row = {int(u): r for r, u in enumerate(users)}
     hits = {"warm": [0, 0], "cold": [0, 0]}
     for u, e in zip(test_df["user_id"].map(catalog.user_index), test_df["event_id"]):
         if pd.isna(u) or int(u) not in row or e not in catalog.item_index:
             continue
-        g = "warm" if e in warm_items else "cold"
-        hits[g][1] += 1
-        hits[g][0] += int(catalog.item_index[e] in topk[row[int(u)], :k])
-    return {f"recall@{k}_{g}": (h / n if n else np.nan) for g, (h, n) in hits.items()} | \
-           {f"n_test_{g}": n for g, (h, n) in hits.items()}
+        group = "warm" if e in warm_items else "cold"
+        hits[group][1] += 1
+        hits[group][0] += int(catalog.item_index[e] in topk[row[int(u)], :k])
+    return {
+        **{f"recall@{k}_{g}": (h / n if n else np.nan) for g, (h, n) in hits.items()},
+        **{f"n_test_{g}": n for g, (h, n) in hits.items()}
+    }
 
 
-# =========================================================================== tuning
-def grid_search(factory, param_grid: dict, catalog, train_df, val_df, metric="ndcg@10", item_vectors=None):
-    """Fit factory(**params) for every combination; evaluate on the VALIDATION split. Returns (results_df, best_params)."""
+def grid_search(factory, param_grid: dict, catalog, train_df, val_df,
+                metric="ndcg@10", item_vectors=None):
     rows = []
     for values in itertools.product(*param_grid.values()):
         params = dict(zip(param_grid.keys(), values))
         model = factory(**params).fit(catalog, train_df)
         m, _, _ = evaluate_model(model, catalog, val_df, ks=(10,), item_vectors=item_vectors)
         rows.append({**params, **m})
-    res = pd.DataFrame(rows).sort_values(metric, ascending=False).reset_index(drop=True)
+    res = pd.DataFrame(rows)
+    if res.empty or metric not in res or res[metric].isna().all():
+        return res, {k: list(v)[0] for k, v in param_grid.items()}
+    res = res.sort_values(metric, ascending=False).reset_index(drop=True)
     return res, {k: res.loc[0, k] for k in param_grid}
 
 
 def load_splits(clean_dir="data/cleaned"):
-    """Load the train / validation / test tables written by notebook 02 or scripts/run_pipeline.py."""
     from pathlib import Path
     return tuple(pd.read_csv(Path(clean_dir) / f"{n}.csv") for n in ("train", "val", "test"))

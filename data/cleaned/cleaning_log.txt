@@ -1,1 +1,8 @@
-Source: wuyuehit/meetup_dataset (Meetup EBSN participation graph)\nPositive interaction: one observed user-event participation edge; implicit feedback only.\nRaw unique interactions: 21,144,686; users: 2,832,226; events: 2,766,894\nAfter iterative k-core (user>=3, event>=3): 17,612,996\nFinal subset: 30,000 interactions; 28,407 users; 29,429 events\nEvent metadata available: hosting group ID only. Date, venue, city, country, description and explicit negative feedback are not provided in this repository.
+Source: wuyuehit/meetup_dataset (Meetup EBSN participation graph)
+Positive interaction: one observed user-event participation edge; implicit feedback only.
+Raw unique interactions: 21,144,686; users: 2,832,226; events: 2,766,894
+After full-graph k-core: 17,612,996
+Sampling: event-centred selection of up to 2,000 popular events, followed by up to 1,500 highly active users; up to 20 interactions per user.
+Final subset: 30,000 interactions; 1,500 users; 1,645 events
+Median interactions/user: 20.0; median interactions/event: 14.0
+Event metadata available: hosting group ID only. Date, venue, city, country, description and explicit negative feedback are not provided in this repository.

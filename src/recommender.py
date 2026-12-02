@@ -60,17 +60,24 @@ class Catalog:
 
 
 # =========================================================================== item features
-def build_item_features(catalog: Catalog, word_weight=1.0, city_weight=0.6, country_weight=0.2,
-                        weekday_weight=0.3, daypart_weight=0.2, top_cities=200) -> sp.csr_matrix:
-    """Build event content from the available Meetup event->group relationship.
+def build_item_features(catalog):
+    """Build normalized event-group features.
 
-    This source release does not provide event descriptions, timestamps or venues.
-    Hosting-group identity is therefore the sole content feature; this is a
-    transparent limitation rather than fabricated metadata.
+    Events with missing group IDs receive zero feature vectors.
+    They are not treated as members of a shared group.
     """
     ev = catalog.events
-    groups = ev["group_id"].fillna("unknown").astype(str) if "group_id" in ev else pd.Series("unknown", index=ev.index)
-    X = sp.csr_matrix(pd.get_dummies(groups).to_numpy(dtype=np.float64))
+
+    if "group_id" not in ev.columns:
+        return sp.csr_matrix((len(ev), 0), dtype=np.float64)
+
+    groups = ev["group_id"].astype("string")
+    known = groups.notna() & groups.ne("-1")
+
+    X = sp.csr_matrix(
+        pd.get_dummies(groups.where(known), dtype=np.float64).to_numpy()
+    )
+
     return normalize(X).astype(np.float64)
 
 
@@ -95,16 +102,34 @@ class BaseRecommender:
     def topk_with_scores(self, user_idx, k=10, exclude_seen=True):
         user_idx = np.asarray(user_idx)
         scores = np.asarray(self.score(user_idx), dtype=np.float64)
-        # tiny popularity tie-break so users with empty profiles still get a sensible list
-        scores = scores + 1e-9 * (self.item_pop / max(self.item_pop.max(), 1))
+
         if exclude_seen:
             r, c = self.R[user_idx].nonzero()
             scores[r, c] = -np.inf
+
+        for row in range(len(user_idx)):
+            available = np.isfinite(scores[row])
+
+            if not available.any() or np.max(scores[row, available]) <= 0:
+                scores[row] = self.item_pop.astype(np.float64)
+
+                if exclude_seen:
+                    seen = self.R[user_idx[row]].indices
+                    scores[row, seen] = -np.inf
+
+        scores += 1e-9 * (
+            self.item_pop / max(self.item_pop.max(), 1)
+        )
+
         k = min(k, scores.shape[1])
         part = np.argpartition(-scores, k - 1, axis=1)[:, :k]
         part_scores = np.take_along_axis(scores, part, axis=1)
         order = np.argsort(-part_scores, axis=1)
-        return np.take_along_axis(part, order, 1), np.take_along_axis(part_scores, order, 1)
+
+        return (
+            np.take_along_axis(part, order, 1),
+            np.take_along_axis(part_scores, order, 1)
+        )
 
     def topk(self, user_idx, k=10, exclude_seen=True):
         return self.topk_with_scores(user_idx, k, exclude_seen)[0]
